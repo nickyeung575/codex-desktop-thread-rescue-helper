@@ -16,6 +16,7 @@ def thread_row(**overrides):
         "status_label": "正常 / Healthy",
         "inspect_status": "no_open_turn",
         "compact_state_kind": "none",
+        "compact_state_timestamp_ms": None,
         "compact_state_label": "-",
         "compact_state_detail": "",
         "frontend_sync_label": "",
@@ -147,6 +148,72 @@ class ProductizationTests(unittest.TestCase):
         self.assertEqual(recommendation["action"], "等待或刷新")
         self.assertIn("不要立刻 patch", recommendation["reason"])
 
+    def test_action_guard_blocks_recovery_when_backend_healed(self):
+        row = thread_row(
+            status_rank="sync",
+            inspect_status="no_open_turn",
+            compact_state_kind="success",
+            frontend_sync_label="Backend compacted; UI may be stale",
+        )
+
+        manual = rescue_gui.determine_action_guard(row, "manual_compact")
+        fallback = rescue_gui.determine_action_guard(row, "fallback_compact_gpt54")
+        soft_reload = rescue_gui.determine_action_guard(row, "soft_reload")
+
+        self.assertFalse(manual["enabled"])
+        self.assertFalse(fallback["enabled"])
+        self.assertTrue(soft_reload["enabled"])
+
+    def test_action_guard_allows_fallback_only_for_compact_failures(self):
+        normal_stuck = thread_row(status_rank="stuck", inspect_status="orphan_task_started")
+        fallback = rescue_gui.determine_action_guard(normal_stuck, "fallback_compact_gpt54")
+        self.assertFalse(fallback["enabled"])
+        self.assertEqual(fallback["status"], "fallback_not_recommended")
+
+        compact_failed = thread_row(
+            status_rank="stuck",
+            inspect_status="orphan_task_started",
+            compact_state_kind="failure",
+            compact_state_label="Latest compact returned 500",
+            compact_state_detail="error sending request for url (https://chatgpt.com/backend-api/codex/responses/compact)",
+        )
+        fallback = rescue_gui.determine_action_guard(compact_failed, "fallback_compact_gpt54")
+        self.assertTrue(fallback["enabled"])
+        self.assertTrue(fallback["confirm_required"])
+
+    def test_action_guard_blocks_active_not_stuck_thread(self):
+        row = thread_row(status_rank="active", inspect_status="orphan_task_started")
+
+        manual = rescue_gui.determine_action_guard(row, "manual_compact")
+        repair = rescue_gui.determine_action_guard(row, "repair_selected")
+
+        self.assertTrue(manual["enabled"])
+        self.assertTrue(manual["confirm_required"])
+        self.assertFalse(repair["enabled"])
+        self.assertEqual(manual["status"], "active_confirm")
+
+    def test_compact_success_with_stale_open_turn_allows_frontend_sync(self):
+        row = thread_row(
+            status_rank="active",
+            inspect_status="orphan_task_started",
+            compact_state_kind="success",
+            compact_state_timestamp_ms=1777370405000,
+            compact_state_label="Latest compact succeeded",
+            open_turns=[{"turn_id": "turn-open", "started_at": 1777370400}],
+        )
+
+        recommendation = rescue_gui.determine_recommended_action(row)
+        soft_reload = rescue_gui.determine_action_guard(row, "soft_reload")
+        restart = rescue_gui.determine_action_guard(row, "restart_renderer")
+        manual = rescue_gui.determine_action_guard(row, "manual_compact")
+        fallback = rescue_gui.determine_action_guard(row, "fallback_compact_gpt54")
+
+        self.assertEqual(recommendation["action"], "软刷新")
+        self.assertTrue(soft_reload["enabled"])
+        self.assertTrue(restart["enabled"])
+        self.assertFalse(manual["enabled"])
+        self.assertFalse(fallback["enabled"])
+
     def test_rollout_fixture_detects_no_open_turn(self):
         info = rescue_gui.inspect_thread(
             {"id": "thread-ok", "title": "OK"},
@@ -262,6 +329,19 @@ class ProductizationTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["open_turn_ids"], ["turn-open"])
+
+    def test_preflight_blocks_compacted_stale_open_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db = Path(tmp) / "state_5.sqlite"
+            state_db.write_text("", encoding="utf-8")
+            result = rescue_gui.preflight_rescue_action(
+                codex_home=Path(tmp),
+                thread=thread_row(rollout_path=str(FIXTURES / "rollout_compacted_but_stale_open_turn.jsonl")),
+                action="manual_compact",
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "backend_healed_stale_open_turn")
 
     def test_patch_repair_requires_same_open_turn_after_failures(self):
         before = [{"turn_id": "turn-open"}]

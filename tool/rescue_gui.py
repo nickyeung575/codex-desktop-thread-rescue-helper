@@ -590,6 +590,22 @@ def determine_frontend_sync_hint(
     )
 
 
+def compact_success_covers_open_turns(
+    *,
+    compact_state_kind: str,
+    compact_state_timestamp_ms: int | None,
+    open_turns: list[dict],
+) -> bool:
+    if compact_state_kind != "success" or not compact_state_timestamp_ms or not open_turns:
+        return False
+    latest_open_turn_ms = 0
+    for turn in open_turns:
+        started_at = turn.get("started_at")
+        if isinstance(started_at, (int, float)):
+            latest_open_turn_ms = max(latest_open_turn_ms, int(started_at * 1000))
+    return bool(latest_open_turn_ms and compact_state_timestamp_ms >= latest_open_turn_ms)
+
+
 def determine_recommended_action(row) -> dict[str, str]:
     status_rank = (getattr(row, "status_rank", "") or "").lower()
     inspect_status = (getattr(row, "inspect_status", "") or "").lower()
@@ -598,6 +614,12 @@ def determine_recommended_action(row) -> dict[str, str]:
     compact_detail = getattr(row, "compact_state_detail", "") or ""
     compact_text = f"{compact_label} {compact_detail}".lower()
     frontend_sync_label = getattr(row, "frontend_sync_label", "") or ""
+
+    if compact_success_with_stale_open_turn(row):
+        return {
+            "action": "软刷新",
+            "reason": "compact 已经成功，但 rollout 仍残留 open turn；这通常是状态/前端未同步，先软刷新，再重载界面。",
+        }
 
     if compact_kind == "failure":
         if any(marker in compact_text for marker in ("404", "403", "model", "access", "unavailable", "does not exist")):
@@ -644,6 +666,142 @@ def determine_recommended_action(row) -> dict[str, str]:
     return {
         "action": "查看详情",
         "reason": "状态不够明确；先查看 compact 状态、rollout 和最近动作结果。",
+    }
+
+
+def compact_failure_suggests_gpt54_fallback(row) -> bool:
+    compact_kind = (getattr(row, "compact_state_kind", "") or "").lower()
+    compact_label = getattr(row, "compact_state_label", "") or ""
+    compact_detail = getattr(row, "compact_state_detail", "") or ""
+    compact_text = f"{compact_label} {compact_detail}".lower()
+    failure_markers = (
+        "404",
+        "403",
+        "500",
+        "model",
+        "access",
+        "unavailable",
+        "does not exist",
+        "send error",
+        "sending request",
+        "failed",
+    )
+    return compact_kind == "failure" and any(marker in compact_text for marker in failure_markers)
+
+
+def compact_success_with_stale_open_turn(row) -> bool:
+    inspect_status = (getattr(row, "inspect_status", "") or "").lower()
+    return inspect_status == "orphan_task_started" and compact_success_covers_open_turns(
+        compact_state_kind=(getattr(row, "compact_state_kind", "") or "").lower(),
+        compact_state_timestamp_ms=getattr(row, "compact_state_timestamp_ms", None),
+        open_turns=getattr(row, "open_turns", []) or [],
+    )
+
+
+def determine_action_guard(row, action: str) -> dict:
+    if row is None:
+        return {
+            "enabled": False,
+            "status": "no_selection",
+            "reason": "先选中一条线程。",
+        }
+
+    status_rank = (getattr(row, "status_rank", "") or "").lower()
+    inspect_status = (getattr(row, "inspect_status", "") or "").lower()
+    has_open_turn = inspect_status == "orphan_task_started"
+    recommendation = determine_recommended_action(row)
+    recommended_action = recommendation["action"]
+
+    if action in {"manual_compact", "fallback_compact_gpt54", "repair_selected"}:
+        if not has_open_turn:
+            return {
+                "enabled": False,
+                "status": "no_open_turn",
+                "reason": "这条线程没有 open turn；不要运行修复动作。若页面旧，使用软刷新或重载界面。",
+                "recommended_action": recommended_action,
+            }
+        if compact_success_with_stale_open_turn(row):
+            return {
+                "enabled": False,
+                "status": "backend_compacted_but_stale",
+                "reason": "compact 已经覆盖这个 open turn；不要再重复压缩或回退，必要时重启 Codex Desktop。",
+                "recommended_action": recommended_action,
+            }
+
+    if action == "manual_compact":
+        if status_rank == "active":
+            return {
+                "enabled": True,
+                "status": "active_confirm",
+                "reason": "线程还有 open turn，但未达到卡死阈值；通常先等待或刷新。若你确认页面长时间停住，可以手动压缩。",
+                "recommended_action": recommended_action,
+                "confirm_required": True,
+            }
+        return {
+            "enabled": True,
+            "status": "ready",
+            "reason": "当前有 open turn，且已经达到救援条件；可先手动压缩。",
+            "recommended_action": recommended_action,
+        }
+
+    if action == "fallback_compact_gpt54":
+        if not compact_failure_suggests_gpt54_fallback(row) or recommended_action != "5.4 回退":
+            return {
+                "enabled": False,
+                "status": "fallback_not_recommended",
+                "reason": "只有 compact 明确出现模型权限、404/403/500 或发送失败时，才建议点 5.4 回退。",
+                "recommended_action": recommended_action,
+            }
+        return {
+            "enabled": True,
+            "status": "ready_with_confirm",
+            "reason": "5.4 回退只用于本次 compact，不应当作刷新按钮；执行前会再次确认。",
+            "recommended_action": recommended_action,
+            "confirm_required": True,
+        }
+
+    if action == "repair_selected":
+        if status_rank != "stuck":
+            return {
+                "enabled": False,
+                "status": "repair_not_recommended",
+                "reason": "一键修复只给明确卡死的 open turn 使用；普通 active 状态先等待或刷新。",
+                "recommended_action": recommended_action,
+            }
+        return {
+            "enabled": True,
+            "status": "ready",
+            "reason": "线程已符合卡死救援条件；仍会先走 preflight。",
+            "recommended_action": recommended_action,
+        }
+
+    if action in {"soft_reload", "restart_renderer"}:
+        if has_open_turn and not compact_success_with_stale_open_turn(row):
+            return {
+                "enabled": False,
+                "status": "open_turn_present",
+                "reason": "仍有 open turn 时不要用前端刷新当修复手段；先处理后端 open turn。",
+                "recommended_action": recommended_action,
+            }
+        if has_open_turn:
+            return {
+                "enabled": True,
+                "status": "backend_compacted_but_stale",
+                "reason": "compact 已成功但 rollout 仍残留 open turn；允许同步前端/界面状态。",
+                "recommended_action": recommended_action,
+            }
+        return {
+            "enabled": True,
+            "status": "ready",
+            "reason": "后端没有 open turn；如果页面旧，可以同步前端。",
+            "recommended_action": recommended_action,
+        }
+
+    return {
+        "enabled": True,
+        "status": "ready",
+        "reason": "动作可用。",
+        "recommended_action": recommended_action,
     }
 
 
@@ -700,6 +858,18 @@ def preflight_rescue_action(*, codex_home: Path, thread: ThreadSummary, action: 
 
     info = inspect_thread(thread.raw_thread, rollout_path)
     compact_state = load_thread_compact_state(codex_home, thread.thread_id, rollout_path)
+    if compact_success_covers_open_turns(
+        compact_state_kind=compact_state.get("kind") or "",
+        compact_state_timestamp_ms=compact_state.get("timestamp_ms"),
+        open_turns=info.get("open_turns") or [],
+    ):
+        return {
+            "ok": False,
+            "status": "backend_healed_stale_open_turn",
+            "detail": "Compact already succeeded after this open turn started. Do not run another rescue action; restart Codex Desktop if the UI still shows the stale turn.",
+            "inspect": info,
+            "compact_state": compact_state,
+        }
     if info["status"] != "orphan_task_started":
         if compact_state.get("kind") == "success":
             return {
@@ -864,7 +1034,7 @@ def assess_thread_risk(
             )
         )
 
-    if inspect_status == "orphan_task_started" or status_rank == "stuck":
+    if status_rank != "sync" and (inspect_status == "orphan_task_started" or status_rank == "stuck"):
         score += 2
         reasons.append(bi("它当前已经进入悬空 turn / 卡住状态。", "It is currently in an open-turn / stuck state."))
 
@@ -965,7 +1135,14 @@ def load_thread_rows(
                         and open_age_seconds >= stuck_seconds
                         and (rollout_idle_seconds or 0) >= 30
                     )
-                    if is_stuck:
+                    if compact_success_covers_open_turns(
+                        compact_state_kind=compact_state["kind"],
+                        compact_state_timestamp_ms=compact_state["timestamp_ms"],
+                        open_turns=open_turns,
+                    ):
+                        status_rank = "sync"
+                        status_label = STATUS_TEXT["sync"]
+                    elif is_stuck:
                         status_rank = "stuck"
                         status_label = STATUS_TEXT["stuck"]
                     else:
@@ -1450,6 +1627,7 @@ class RescueApp:
         self.result_queue: queue.Queue = queue.Queue()
         self.current_rows: list[ThreadSummary] = []
         self.row_by_item: dict[str, ThreadSummary] = {}
+        self.action_buttons: dict[str, tk.Button] = {}
         self.busy = False
 
         self.codex_home_var = tk.StringVar(value=str(Path.home() / ".codex"))
@@ -1465,6 +1643,7 @@ class RescueApp:
         self.timeout_ms_var = tk.IntVar(value=DEFAULT_TIMEOUT_MS)
         self.settle_seconds_var = tk.IntVar(value=DEFAULT_SETTLE_SECONDS)
         self.env_summary_var = tk.StringVar(value=bi("环境：尚未检查", "Environment: not checked"))
+        self.action_hint_var = tk.StringVar(value=bi("选中线程后显示可用动作。", "Select a thread to show available actions."))
         self.last_action_result: dict | None = None
 
         self.style = ttk.Style()
@@ -1475,6 +1654,7 @@ class RescueApp:
         self._configure_styles()
 
         self._build_ui()
+        self.update_action_guards(None)
         self.update_environment_status()
         self.root.after(150, self._poll_queue)
         self.refresh_threads()
@@ -1672,7 +1852,14 @@ class RescueApp:
             row=0, column=5, sticky="ew", padx=(8, 14), ipady=6
         )
         self._button(filters, text="刷新", command=self.refresh_threads, row=0, column=6, bg="#dbe5f1", fg=COLORS["ink"], padx=(0, 8))
-        self._button(filters, text="修复选中", command=self.repair_selected, row=0, column=7, bg=COLORS["accent"])
+        self.action_buttons["repair_selected"] = self._button(
+            filters,
+            text="修复选中",
+            command=self.repair_selected,
+            row=0,
+            column=7,
+            bg=COLORS["accent"],
+        )
 
         options = self._section(
             controls,
@@ -1731,10 +1918,52 @@ class RescueApp:
         )
         for column in range(4):
             actions.columnconfigure(column, weight=1, uniform="actions")
-        self._button(actions, text="手动压缩", command=self.compact_selected_gpt54, row=0, column=0, bg=COLORS["safe"], padx=(0, 8))
-        self._button(actions, text="5.4 回退", command=self.fallback_compact_selected_gpt54, row=0, column=1, bg="#d97706", padx=(0, 8))
-        self._button(actions, text="软刷新", command=self.soft_reload_ui, row=0, column=2, bg="#dbe5f1", fg=COLORS["ink"], padx=(0, 8))
-        self._button(actions, text="重载界面", command=self.restart_renderer_only, row=0, column=3, bg="#dbe5f1", fg=COLORS["ink"])
+        self.action_buttons["manual_compact"] = self._button(
+            actions,
+            text="手动压缩",
+            command=self.compact_selected_gpt54,
+            row=0,
+            column=0,
+            bg=COLORS["safe"],
+            padx=(0, 8),
+        )
+        self.action_buttons["fallback_compact_gpt54"] = self._button(
+            actions,
+            text="5.4 回退",
+            command=self.fallback_compact_selected_gpt54,
+            row=0,
+            column=1,
+            bg="#d97706",
+            padx=(0, 8),
+        )
+        self.action_buttons["soft_reload"] = self._button(
+            actions,
+            text="软刷新",
+            command=self.soft_reload_ui,
+            row=0,
+            column=2,
+            bg="#dbe5f1",
+            fg=COLORS["ink"],
+            padx=(0, 8),
+        )
+        self.action_buttons["restart_renderer"] = self._button(
+            actions,
+            text="重载界面",
+            command=self.restart_renderer_only,
+            row=0,
+            column=3,
+            bg="#dbe5f1",
+            fg=COLORS["ink"],
+        )
+        tk.Label(
+            actions,
+            textvariable=self.action_hint_var,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+        ).grid(row=1, column=0, columnspan=4, sticky="ew", pady=(8, 0))
 
         env_frame = self._section(
             controls,
@@ -1986,6 +2215,74 @@ class RescueApp:
         self.details.configure(state="disabled")
         return verification
 
+    def update_action_guards(self, row: ThreadSummary | None = None) -> None:
+        labels = {
+            "repair_selected": "修复选中",
+            "manual_compact": "手动压缩",
+            "fallback_compact_gpt54": "5.4 回退",
+            "soft_reload": "软刷新",
+            "restart_renderer": "重载界面",
+        }
+        disabled_reasons = []
+        for action, button in self.action_buttons.items():
+            guard = determine_action_guard(row, action)
+            button.configure(state=("normal" if guard["enabled"] else "disabled"))
+            if not guard["enabled"]:
+                disabled_reasons.append(f"{labels[action]}: {guard['reason']}")
+
+        if row is None:
+            self.action_hint_var.set(bi("选中线程后显示可用动作。", "Select a thread to show available actions."))
+            return
+
+        recommendation = determine_recommended_action(row)
+        if disabled_reasons:
+            first_reason = disabled_reasons[0]
+            self.action_hint_var.set(
+                f"{bi('当前建议', 'Recommended')}: {recommendation['action']}。{first_reason}"
+            )
+        else:
+            self.action_hint_var.set(
+                f"{bi('当前建议', 'Recommended')}: {recommendation['action']}。{recommendation['reason']}"
+            )
+
+    def ensure_action_allowed(self, row: ThreadSummary, action: str) -> bool:
+        guard = determine_action_guard(row, action)
+        if not guard["enabled"]:
+            self.status_var.set(f"Action blocked: {guard['status']}")
+            messagebox.showinfo(
+                APP_TITLE,
+                f"{bi('已阻止这个动作', 'This action was blocked')}.\n\n"
+                f"{guard['reason']}\n\n"
+                f"{bi('当前建议', 'Recommended')}: {guard.get('recommended_action', '-')}",
+            )
+            self.refresh_threads()
+            return False
+
+        if guard.get("confirm_required"):
+            if action == "manual_compact":
+                proceed = messagebox.askyesno(
+                    APP_TITLE,
+                    bi(
+                        "这个线程仍显示为 active，工具还没判定它卡死。\n\n如果 Codex 页面已经长时间停在压缩/处理中，可以继续手动压缩；否则建议先等待或刷新列表。\n\n继续手动压缩吗？",
+                        "This thread still looks active, so the tool has not classified it as stuck.\n\nIf the Codex page has been sitting on compaction/processing for a long time, manual compact can continue; otherwise wait or refresh first.\n\nContinue manual compact?",
+                    ),
+                )
+                if not proceed:
+                    return False
+                return True
+
+            proceed = messagebox.askyesno(
+                APP_TITLE,
+                bi(
+                    "确认执行 5.4 回退？\n\n它只应该在 compact 明确失败时使用，不要当作刷新按钮。执行后如果后端已好但页面旧，请用软刷新或重载界面。",
+                    "Run 5.4 fallback?\n\nUse it only when compact clearly failed. Do not use it as a refresh button. If the backend heals but the page is stale, use Soft Reload or Restart Renderer.",
+                ),
+            )
+            if not proceed:
+                return False
+
+        return True
+
     def run_background(self, action_text: str, func, callback) -> None:
         if self.busy:
             return
@@ -2064,6 +2361,8 @@ class RescueApp:
             self.tree.selection_set(first_item)
             self.tree.focus(first_item)
             self.on_select()
+        else:
+            self.update_action_guards(None)
 
         running_text = bi("正在运行", "running") if is_codex_running() else bi("未运行", "not running")
         self.status_var.set(f"{bi('已加载线程数量', 'Loaded threads')}: {len(rows)}. Codex Desktop {running_text}.")
@@ -2072,8 +2371,10 @@ class RescueApp:
     def on_select(self, _event=None) -> None:
         row = self.selected_row()
         if not row:
+            self.update_action_guards(None)
             return
 
+        self.update_action_guards(row)
         recommendation = determine_recommended_action(row)
         detail_lines = [
             f"{bi('当前建议', 'Recommended Action')}: {recommendation['action']}",
@@ -2149,6 +2450,8 @@ class RescueApp:
         if not row:
             messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
             return
+        if not self.ensure_action_allowed(row, "repair_selected"):
+            return
 
         preflight = self.preflight_or_warn(row, "repair_selected")
         if preflight is None:
@@ -2199,6 +2502,8 @@ class RescueApp:
         row = self.selected_row()
         if not row:
             messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
+            return
+        if not self.ensure_action_allowed(row, "fallback_compact_gpt54"):
             return
 
         preflight = self.preflight_or_warn(row, "fallback_compact_gpt54")
@@ -2280,6 +2585,8 @@ class RescueApp:
         if not row:
             messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
             return
+        if not self.ensure_action_allowed(row, "manual_compact"):
+            return
 
         preflight = self.preflight_or_warn(row, "manual_compact")
         if preflight is None:
@@ -2357,16 +2664,11 @@ class RescueApp:
         self.refresh_threads()
     def soft_reload_ui(self) -> None:
         row = self.selected_row()
-        if row and row.inspect_status == "orphan_task_started":
-            proceed = messagebox.askyesno(
-                APP_TITLE,
-                bi(
-                    "当前选中线程仍然显示有 open turn。软刷新前端更适合“后台已好但页面没刷新”的情况。\n\n仍然继续吗？",
-                    "The selected thread still has an open turn. Soft Reload UI is mainly for when the backend is already healed but the page stayed stale.\n\nDo you want to continue anyway?",
-                ),
-            )
-            if not proceed:
-                return
+        if not row:
+            messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
+            return
+        if not self.ensure_action_allowed(row, "soft_reload"):
+            return
 
         self.run_background(
             bi("正在软刷新 Codex 前端...", "Sending a soft Codex UI reload..."),
@@ -2375,6 +2677,13 @@ class RescueApp:
         )
 
     def restart_renderer_only(self) -> None:
+        row = self.selected_row()
+        if not row:
+            messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
+            return
+        if not self.ensure_action_allowed(row, "restart_renderer"):
+            return
+
         proceed = messagebox.askyesno(
             APP_TITLE,
             bi(
