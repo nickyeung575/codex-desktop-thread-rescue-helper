@@ -1335,8 +1335,8 @@ class RescueApp:
             font=("Segoe UI Semibold", 10),
             anchor="w",
             padx=12,
-            pady=(8, 0),
-        ).grid(row=0, column=0, sticky="ew")
+            pady=0,
+        ).grid(row=0, column=0, sticky="ew", pady=(8, 0))
         body = tk.Frame(outer, bg=COLORS["panel"], padx=12, pady=10)
         body.grid(row=1, column=0, sticky="ew")
         return body
