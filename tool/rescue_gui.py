@@ -647,6 +647,116 @@ def determine_recommended_action(row) -> dict[str, str]:
     }
 
 
+def turn_ids(open_turns: list[dict]) -> list[str]:
+    return [str(turn.get("turn_id")) for turn in (open_turns or []) if turn.get("turn_id")]
+
+
+def can_patch_repair(
+    *,
+    before_open_turns: list[dict],
+    after_open_turns: list[dict],
+    compact_ok: bool,
+    live_interrupt_ok: bool,
+) -> dict:
+    before_ids = turn_ids(before_open_turns)
+    after_ids = turn_ids(after_open_turns)
+    if compact_ok:
+        return {"ok": False, "status": "compact_succeeded", "detail": "Compact already succeeded; do not patch."}
+    if live_interrupt_ok:
+        return {"ok": False, "status": "live_interrupt_succeeded", "detail": "Live interrupt already cleared the thread; do not patch."}
+    if not before_ids or not after_ids:
+        return {"ok": False, "status": "missing_open_turn", "detail": "No stable open turn is available for patch repair."}
+    if before_ids != after_ids:
+        return {
+            "ok": False,
+            "status": "open_turn_changed",
+            "detail": "The open turn changed during repair; refusing patch repair.",
+            "before_turn_ids": before_ids,
+            "after_turn_ids": after_ids,
+        }
+    return {
+        "ok": True,
+        "status": "ready",
+        "detail": f"Patch repair is limited to the same open turn(s): {', '.join(after_ids)}.",
+        "turn_ids": after_ids,
+    }
+
+
+def preflight_rescue_action(*, codex_home: Path, thread: ThreadSummary, action: str) -> dict:
+    state_db = codex_home / "state_5.sqlite"
+    rollout_path = Path(thread.rollout_path)
+    if not state_db.exists():
+        return {
+            "ok": False,
+            "status": "missing_state_db",
+            "detail": f"Codex state database was not found: {state_db}",
+        }
+    if not rollout_path.exists():
+        return {
+            "ok": False,
+            "status": "missing_rollout",
+            "detail": f"Rollout file was not found: {rollout_path}",
+        }
+
+    info = inspect_thread(thread.raw_thread, rollout_path)
+    compact_state = load_thread_compact_state(codex_home, thread.thread_id, rollout_path)
+    if info["status"] != "orphan_task_started":
+        if compact_state.get("kind") == "success":
+            return {
+                "ok": False,
+                "status": "backend_healed",
+                "detail": "Backend already looks healed. Refresh the list, then use Soft Reload if the chat page is stale.",
+                "inspect": info,
+                "compact_state": compact_state,
+            }
+        return {
+            "ok": False,
+            "status": "already_healthy",
+            "detail": "This thread no longer has an open turn. Refresh the list before running a rescue action.",
+            "inspect": info,
+            "compact_state": compact_state,
+        }
+
+    return {
+        "ok": True,
+        "status": "ready",
+        "detail": f"{action} can run against the current open turn state.",
+        "inspect": info,
+        "compact_state": compact_state,
+        "open_turn_ids": turn_ids(info.get("open_turns") or []),
+    }
+
+
+def classify_post_action_result(payload: dict) -> dict[str, str]:
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    after_status = payload.get("after_status") or result.get("after_status") or result.get("after_live_status") or "-"
+    open_turns = payload.get("after_open_turns") or result.get("after_open_turns") or result.get("after_live_open_turns") or []
+    compact_ok = bool(result.get("ok") or result.get("compact_succeeded") or result.get("status") == "compact_succeeded")
+    if after_status == "no_open_turn":
+        return {
+            "status": "success",
+            "label": "成功",
+            "detail": "Post-check found no open turn.",
+        }
+    if compact_ok and after_status == "orphan_task_started":
+        return {
+            "status": "needs_manual_confirm",
+            "label": "需要手动确认",
+            "detail": "Compact appears to have succeeded, but the rollout still shows an open turn. Refresh or inspect the chat page.",
+        }
+    if open_turns or after_status == "orphan_task_started":
+        return {
+            "status": "unresolved",
+            "label": "未解决",
+            "detail": f"Post-check still sees open turn(s): {', '.join(turn_ids(open_turns)) or after_status}.",
+        }
+    return {
+        "status": "needs_manual_confirm",
+        "label": "需要手动确认",
+        "detail": "The action finished, but the final thread state is not conclusive.",
+    }
+
+
 def run_powershell(script: str, timeout_seconds: int = 30) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
@@ -1196,6 +1306,7 @@ def run_one_click_repair(
 ) -> dict:
     rollout_path = Path(thread.rollout_path)
     before = inspect_thread(thread.raw_thread, rollout_path)
+    patch_gate: dict | None = None
     result = {
         "timestamp": utc_timestamp(),
         "thread_id": thread.thread_id,
@@ -1251,6 +1362,18 @@ def run_one_click_repair(
                 append_jsonl(output_dir / "gui_actions.jsonl", result)
                 return result
 
+            patch_gate = can_patch_repair(
+                before_open_turns=before.get("open_turns") or [],
+                after_open_turns=after_live.get("open_turns") or [],
+                compact_ok=bool(compact_assist_result.get("ok")),
+                live_interrupt_ok=False,
+            )
+            result["patch_repair_gate"] = patch_gate
+            if not patch_gate["ok"]:
+                result["status"] = f"patch_repair_blocked_{patch_gate['status']}"
+                append_jsonl(output_dir / "gui_actions.jsonl", result)
+                return result
+
             refreshed = refreshed_thread_summary(thread, after_live)
             fallback_result = run_fallback_repair(
                 codex_home=codex_home,
@@ -1276,6 +1399,18 @@ def run_one_click_repair(
             append_jsonl(output_dir / "gui_actions.jsonl", result)
             return result
 
+        patch_gate = can_patch_repair(
+            before_open_turns=before.get("open_turns") or [],
+            after_open_turns=after_live.get("open_turns") or [],
+            compact_ok=bool(compact_assist_result.get("ok")),
+            live_interrupt_ok=after_live["status"] != "orphan_task_started",
+        )
+        result["patch_repair_gate"] = patch_gate
+        if not patch_gate["ok"]:
+            result["status"] = f"patch_repair_blocked_{patch_gate['status']}"
+            append_jsonl(output_dir / "gui_actions.jsonl", result)
+            return result
+
         refreshed = refreshed_thread_summary(thread, after_live)
         fallback_result = run_fallback_repair(
             codex_home=codex_home,
@@ -1293,14 +1428,12 @@ def run_one_click_repair(
         append_jsonl(output_dir / "gui_actions.jsonl", result)
         return result
 
-    fallback_result = run_fallback_repair(
-        codex_home=codex_home,
-        thread=thread,
-        output_dir=output_dir,
-        repair_all_open_turns=repair_all_open_turns,
-    )
-    result["fallback"] = fallback_result
-    result["status"] = "repaired_fallback"
+    result["patch_repair_gate"] = {
+        "ok": False,
+        "status": "live_interrupt_not_attempted",
+        "detail": "Codex Desktop is not running, so live interrupt was not attempted. Patch repair is blocked.",
+    }
+    result["status"] = "patch_repair_blocked_live_interrupt_not_attempted"
     append_jsonl(output_dir / "gui_actions.jsonl", result)
     return result
 
@@ -1803,11 +1936,14 @@ class RescueApp:
         self.status_var.set("Copied diagnostics")
 
     def confirm_repair_risk(self, row: ThreadSummary, allow_fallback: bool) -> bool:
+        target_turns = row.open_turns if self.repair_all_turns_var.get() else ([row.open_turn] if row.open_turn else [])
+        target_turns = [turn for turn in target_turns if turn]
         if allow_fallback:
             fallback_note = (
-                "\n\nPatch repair is enabled: if live repair fails, the tool may append "
-                "turn_aborted to the local rollout. It backs up state and rollout "
-                "under reports/backups first."
+                "\n\nPatch repair is enabled, but it is gated: compact and live interrupt "
+                "must fail, and the same open turn must still be present. If patch repair "
+                f"is allowed, it may patch {len(target_turns)} turn(s). Backups will be "
+                f"written under {self.output_dir / 'backups' / row.thread_id}."
             )
         else:
             fallback_note = (
@@ -1820,6 +1956,35 @@ class RescueApp:
             "action logs under reports."
         )
         return messagebox.askyesno(APP_TITLE, message + fallback_note + "\n\nContinue?")
+
+    def preflight_or_warn(self, row: ThreadSummary, action: str) -> dict | None:
+        codex_home = Path(self.codex_home_var.get()).expanduser()
+        preflight = preflight_rescue_action(codex_home=codex_home, thread=row, action=action)
+        if preflight.get("ok"):
+            return preflight
+
+        self.last_action_result = {"mode": "preflight", "action": action, "result": preflight}
+        self.status_var.set(f"Preflight blocked: {preflight.get('status')}")
+        messagebox.showinfo(
+            APP_TITLE,
+            f"Preflight blocked this action.\n\n{preflight.get('detail', preflight.get('status'))}",
+        )
+        self.refresh_threads()
+        return None
+
+    def append_action_summary(self, title: str, payload: dict) -> dict:
+        verification = classify_post_action_result(payload)
+        payload.setdefault("verification", verification)
+        summary = (
+            f"\n\n{title}:\n"
+            f"Verification: {verification['label']}\n"
+            f"Detail: {verification['detail']}"
+        )
+        self.details.configure(state="normal")
+        self.details.insert(tk.END, summary)
+        self.details.see(tk.END)
+        self.details.configure(state="disabled")
+        return verification
 
     def run_background(self, action_text: str, func, callback) -> None:
         if self.busy:
@@ -1985,6 +2150,10 @@ class RescueApp:
             messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
             return
 
+        preflight = self.preflight_or_warn(row, "repair_selected")
+        if preflight is None:
+            return
+
         if row.inspect_status != "orphan_task_started":
             messagebox.showinfo(APP_TITLE, bi("当前选中的线程看起来并没有卡住。", "The selected thread does not currently look stuck."))
             return
@@ -2011,7 +2180,7 @@ class RescueApp:
             return
 
         def task():
-            return run_one_click_repair(
+            payload = run_one_click_repair(
                 codex_home=codex_home,
                 thread=row,
                 output_dir=output_dir,
@@ -2021,6 +2190,8 @@ class RescueApp:
                 allow_fallback=allow_fallback,
                 repair_all_open_turns=repair_all_open_turns,
             )
+            payload["preflight"] = preflight
+            return payload
 
         self.run_background(bi("正在修复选中线程...", "Repairing selected thread..."), task, self.on_repair_complete)
 
@@ -2030,22 +2201,31 @@ class RescueApp:
             messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
             return
 
+        preflight = self.preflight_or_warn(row, "fallback_compact_gpt54")
+        if preflight is None:
+            return
+
         codex_home = Path(self.codex_home_var.get()).expanduser()
         output_dir = self.output_dir
 
         def task():
+            result = run_external_compact_fallback(
+                codex_home=codex_home,
+                thread_id=row.thread_id,
+                fallback_model="gpt-5.4",
+                timeout_seconds=120,
+                output_dir=output_dir,
+            )
+            after = inspect_thread(row.raw_thread, Path(row.rollout_path))
             return {
                 "timestamp": utc_timestamp(),
                 "mode": "compact_only_gpt54",
                 "thread_id": row.thread_id,
                 "title": row.title,
-                "result": run_external_compact_fallback(
-                    codex_home=codex_home,
-                    thread_id=row.thread_id,
-                    fallback_model="gpt-5.4",
-                    timeout_seconds=120,
-                    output_dir=output_dir,
-                ),
+                "preflight": preflight,
+                "result": result,
+                "after_status": after["status"],
+                "after_open_turns": after.get("open_turns") or [],
             }
 
         self.run_background(
@@ -2057,6 +2237,7 @@ class RescueApp:
     def on_repair_complete(self, payload: dict) -> None:
         self.last_action_result = payload
         status = payload.get("status", "unknown")
+        verification = self.append_action_summary("Last Repair Verification", payload)
         self.status_var.set(f"{bi('淇瀹屾垚', 'Repair finished')}: {status}")
 
         self.details.configure(state="normal")
@@ -2067,7 +2248,9 @@ class RescueApp:
         self.details.see(tk.END)
         self.details.configure(state="disabled")
 
-        if status.startswith("repaired_"):
+        self.status_var.set(f"Repair finished: {status} / {verification['label']}")
+
+        if status.startswith("repaired_") or verification["status"] in {"success", "needs_manual_confirm"}:
             messagebox.showinfo(APP_TITLE, FRONTEND_REFRESH_TIP)
 
         self.refresh_threads()
@@ -2078,6 +2261,7 @@ class RescueApp:
         compact_outcome = result.get("compact_outcome") or {}
         status = result.get("status", "unknown")
         outcome = compact_outcome.get("status") or compact_outcome.get("kind") or "-"
+        verification = self.append_action_summary("Last 5.4 Fallback Verification", payload)
         self.status_var.set(f"{bi('5.4 压缩完成', '5.4 compaction finished')}: {status} / {outcome}")
 
         self.details.configure(state="normal")
@@ -2087,6 +2271,7 @@ class RescueApp:
         )
         self.details.see(tk.END)
         self.details.configure(state="disabled")
+        self.status_var.set(f"5.4 compaction finished: {status} / {outcome} / {verification['label']}")
 
         self.refresh_threads()
 
@@ -2094,6 +2279,10 @@ class RescueApp:
         row = self.selected_row()
         if not row:
             messagebox.showinfo(APP_TITLE, bi("请先选中一个线程。", "Select a thread first."))
+            return
+
+        preflight = self.preflight_or_warn(row, "manual_compact")
+        if preflight is None:
             return
 
         codex_home = Path(self.codex_home_var.get()).expanduser()
@@ -2116,6 +2305,7 @@ class RescueApp:
                 "mode": "manual_compact_then_fallback",
                 "thread_id": row.thread_id,
                 "title": row.title,
+                "preflight": preflight,
                 "result": result,
                 "after_status": result.get("after_status"),
                 "after_open_turns": result.get("after_open_turns") or [],
@@ -2140,6 +2330,7 @@ class RescueApp:
         )
         status = result.get("status", "unknown")
         after_status = payload.get("after_status") or result.get("after_status") or "-"
+        verification = self.append_action_summary("Last Manual Compaction Verification", payload)
         self.status_var.set(
             f"{bi('手动压缩完成', 'Manual compaction finished')}: {status} / {outcome} / {bi('后置状态', 'After')}: {after_status}"
         )
@@ -2151,6 +2342,7 @@ class RescueApp:
         )
         self.details.see(tk.END)
         self.details.configure(state="disabled")
+        self.status_var.set(f"Manual compaction finished: {status} / {outcome} / After: {after_status} / {verification['label']}")
 
         compact_ok = bool(result.get("ok"))
         if compact_ok and after_status == "no_open_turn":

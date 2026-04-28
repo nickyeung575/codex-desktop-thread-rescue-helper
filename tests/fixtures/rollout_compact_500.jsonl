@@ -1,0 +1,1 @@
+{"timestamp":"2026-04-28T10:00:00.000Z","type":"event_msg","payload":{"type":"error","message":"error sending request for url (https://chatgpt.com/backend-api/codex/responses/compact): unexpected status 500 Internal Server Error"}}

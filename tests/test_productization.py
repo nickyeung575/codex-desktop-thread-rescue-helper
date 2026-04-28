@@ -1,4 +1,5 @@
 import unittest
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -6,6 +7,7 @@ from tool import rescue_gui
 
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests" / "fixtures"
 
 
 def thread_row(**overrides):
@@ -21,7 +23,12 @@ def thread_row(**overrides):
         "risk_label": "较低复发风险 / Lower recurrence risk",
         "risk_reason": "No strong high-risk signals are visible right now.",
         "open_turns": [],
+        "open_turn": None,
         "open_age_text": "-",
+        "thread_id": "thread-123",
+        "title": "Thread",
+        "rollout_path": str(FIXTURES / "rollout_orphan_task_started.jsonl"),
+        "raw_thread": {"id": "thread-123", "title": "Thread"},
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -139,6 +146,159 @@ class ProductizationTests(unittest.TestCase):
 
         self.assertEqual(recommendation["action"], "等待或刷新")
         self.assertIn("不要立刻 patch", recommendation["reason"])
+
+    def test_rollout_fixture_detects_no_open_turn(self):
+        info = rescue_gui.inspect_thread(
+            {"id": "thread-ok", "title": "OK"},
+            FIXTURES / "rollout_no_open_turn.jsonl",
+        )
+
+        self.assertEqual(info["status"], "no_open_turn")
+        self.assertEqual(info["open_turns"], [])
+
+    def test_rollout_fixture_detects_orphan_task_started(self):
+        info = rescue_gui.inspect_thread(
+            {"id": "thread-open", "title": "Open"},
+            FIXTURES / "rollout_orphan_task_started.jsonl",
+        )
+
+        self.assertEqual(info["status"], "orphan_task_started")
+        self.assertEqual(info["open_turn"]["turn_id"], "turn-open")
+
+    def test_rollout_fixture_detects_compact_model_failure(self):
+        state = rescue_gui.load_rollout_compact_state(FIXTURES / "rollout_compact_404.jsonl")
+
+        self.assertEqual(state["kind"], "failure")
+        self.assertIn("model gpt-5.5", state["detail"])
+
+    def test_rollout_fixture_detects_compact_http_500(self):
+        state = rescue_gui.load_rollout_compact_state(FIXTURES / "rollout_compact_500.jsonl")
+
+        self.assertEqual(state["kind"], "failure")
+        self.assertIn("500", state["detail"])
+
+    def test_rollout_fixture_detects_backend_compacted_state(self):
+        state = rescue_gui.load_rollout_compact_state(FIXTURES / "rollout_compacted_success.jsonl")
+
+        self.assertEqual(state["kind"], "success")
+
+    def test_rollout_fixture_detects_active_not_stuck_open_turn(self):
+        info = rescue_gui.inspect_thread(
+            {"id": "thread-active", "title": "Active"},
+            FIXTURES / "rollout_active_not_stuck.jsonl",
+        )
+        recommendation = rescue_gui.determine_recommended_action(
+            thread_row(
+                inspect_status=info["status"],
+                status_rank="active",
+                open_turns=info["open_turns"],
+                compact_state={"kind": "unknown", "detail": "-"},
+            )
+        )
+
+        self.assertEqual(info["status"], "orphan_task_started")
+        self.assertEqual(recommendation["action"], "等待或刷新")
+
+    def test_preflight_blocks_missing_state_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = rescue_gui.preflight_rescue_action(
+                codex_home=Path(tmp),
+                thread=thread_row(),
+                action="manual_compact",
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "missing_state_db")
+
+    def test_preflight_blocks_missing_rollout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db = Path(tmp) / "state_5.sqlite"
+            state_db.write_text("", encoding="utf-8")
+            result = rescue_gui.preflight_rescue_action(
+                codex_home=Path(tmp),
+                thread=thread_row(rollout_path=str(Path(tmp) / "missing.jsonl")),
+                action="manual_compact",
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "missing_rollout")
+
+    def test_preflight_blocks_already_healthy_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db = Path(tmp) / "state_5.sqlite"
+            state_db.write_text("", encoding="utf-8")
+            result = rescue_gui.preflight_rescue_action(
+                codex_home=Path(tmp),
+                thread=thread_row(rollout_path=str(FIXTURES / "rollout_no_open_turn.jsonl")),
+                action="manual_compact",
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "already_healthy")
+
+    def test_preflight_blocks_backend_healed_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db = Path(tmp) / "state_5.sqlite"
+            state_db.write_text("", encoding="utf-8")
+            result = rescue_gui.preflight_rescue_action(
+                codex_home=Path(tmp),
+                thread=thread_row(rollout_path=str(FIXTURES / "rollout_compacted_success.jsonl")),
+                action="manual_compact",
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "backend_healed")
+
+    def test_preflight_allows_open_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db = Path(tmp) / "state_5.sqlite"
+            state_db.write_text("", encoding="utf-8")
+            result = rescue_gui.preflight_rescue_action(
+                codex_home=Path(tmp),
+                thread=thread_row(rollout_path=str(FIXTURES / "rollout_orphan_task_started.jsonl")),
+                action="manual_compact",
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["open_turn_ids"], ["turn-open"])
+
+    def test_patch_repair_requires_same_open_turn_after_failures(self):
+        before = [{"turn_id": "turn-open"}]
+        after = [{"turn_id": "turn-open"}]
+
+        allowed = rescue_gui.can_patch_repair(
+            before_open_turns=before,
+            after_open_turns=after,
+            compact_ok=False,
+            live_interrupt_ok=False,
+        )
+
+        self.assertTrue(allowed["ok"])
+
+    def test_patch_repair_blocks_changed_open_turn(self):
+        allowed = rescue_gui.can_patch_repair(
+            before_open_turns=[{"turn_id": "old"}],
+            after_open_turns=[{"turn_id": "new"}],
+            compact_ok=False,
+            live_interrupt_ok=False,
+        )
+
+        self.assertFalse(allowed["ok"])
+        self.assertEqual(allowed["status"], "open_turn_changed")
+
+    def test_post_action_classifies_success_unresolved_and_manual_confirm(self):
+        success = rescue_gui.classify_post_action_result({"after_status": "no_open_turn", "result": {"ok": True}})
+        unresolved = rescue_gui.classify_post_action_result(
+            {"after_status": "orphan_task_started", "after_open_turns": [{"turn_id": "t"}], "result": {"ok": False}}
+        )
+        manual = rescue_gui.classify_post_action_result(
+            {"after_status": "orphan_task_started", "result": {"ok": True}}
+        )
+
+        self.assertEqual(success["status"], "success")
+        self.assertEqual(unresolved["status"], "unresolved")
+        self.assertEqual(manual["status"], "needs_manual_confirm")
 
 
 if __name__ == "__main__":
