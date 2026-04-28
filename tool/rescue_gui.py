@@ -1313,6 +1313,91 @@ class RescueApp:
 
         parent.bind("<Configure>", update_wraplength, add="+")
 
+    def _section(
+        self,
+        parent: tk.Widget,
+        *,
+        title: str,
+        row: int,
+        column: int,
+        columnspan: int = 1,
+        padx: tuple[int, int] = (0, 0),
+        pady: tuple[int, int] = (0, 0),
+    ) -> tk.Frame:
+        outer = tk.Frame(parent, bg=COLORS["panel"], highlightbackground=COLORS["border"], highlightthickness=1)
+        outer.grid(row=row, column=column, columnspan=columnspan, sticky="ew", padx=padx, pady=pady)
+        outer.columnconfigure(0, weight=1)
+        tk.Label(
+            outer,
+            text=title,
+            bg=COLORS["panel"],
+            fg=COLORS["ink"],
+            font=("Segoe UI Semibold", 10),
+            anchor="w",
+            padx=12,
+            pady=(8, 0),
+        ).grid(row=0, column=0, sticky="ew")
+        body = tk.Frame(outer, bg=COLORS["panel"], padx=12, pady=10)
+        body.grid(row=1, column=0, sticky="ew")
+        return body
+
+    def _field_label(self, parent: tk.Widget, text: str, row: int, column: int) -> None:
+        tk.Label(
+            parent,
+            text=text,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI Semibold", 9),
+            anchor="w",
+        ).grid(row=row, column=column, sticky="w")
+
+    def _button(
+        self,
+        parent: tk.Widget,
+        *,
+        text: str,
+        command,
+        row: int,
+        column: int,
+        bg: str,
+        fg: str = "#ffffff",
+        padx: tuple[int, int] = (0, 0),
+        columnspan: int = 1,
+    ) -> tk.Button:
+        button = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=bg,
+            activeforeground=fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=14,
+            pady=9,
+            font=("Segoe UI Semibold", 10),
+            cursor="hand2",
+        )
+        button.grid(row=row, column=column, columnspan=columnspan, sticky="ew", padx=padx)
+        return button
+
+    def _checkbutton(self, parent: tk.Widget, text: str, variable: tk.BooleanVar, row: int, column: int) -> None:
+        tk.Checkbutton(
+            parent,
+            text=text,
+            variable=variable,
+            bg=COLORS["panel"],
+            fg=COLORS["ink"],
+            activebackground=COLORS["panel"],
+            activeforeground=COLORS["ink"],
+            selectcolor="#ffffff",
+            relief="flat",
+            highlightthickness=0,
+            font=("Segoe UI", 10),
+        ).grid(row=row, column=column, sticky="w", padx=(0, 12))
+
     def _build_ui(self) -> None:
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(3, weight=1)
@@ -1352,114 +1437,124 @@ class RescueApp:
         hero_tip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 0))
         self._bind_wraplength(hero_tip, hero, padding=36)
 
-        controls = ttk.Frame(self.root, padding=(14, 2, 14, 12), style="App.TFrame")
+        controls = tk.Frame(self.root, bg=COLORS["app_bg"], padx=14, pady=2)
         controls.grid(row=1, column=0, sticky="ew")
         controls.columnconfigure(0, weight=3)
         controls.columnconfigure(1, weight=2)
 
-        filters = ttk.LabelFrame(
+        filters = self._section(
             controls,
-            text=bi("筛选与定位", "Find Threads"),
-            padding=(12, 10),
-            style="Section.TLabelframe",
+            title=bi("筛选与定位", "Find Threads"),
+            row=0,
+            column=0,
+            columnspan=2,
         )
-        filters.grid(row=0, column=0, columnspan=2, sticky="ew")
         filters.columnconfigure(1, weight=2)
         filters.columnconfigure(3, weight=1)
         filters.columnconfigure(5, weight=1)
 
-        ttk.Label(filters, text=bi("Codex 数据目录", "Codex Home"), style="Panel.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Entry(filters, textvariable=self.codex_home_var).grid(row=0, column=1, sticky="ew", padx=(6, 14))
-        ttk.Label(filters, text=bi("工作区筛选", "Workspace Filter"), style="Panel.TLabel").grid(row=0, column=2, sticky="w")
-        ttk.Entry(filters, textvariable=self.workspace_filter_var).grid(row=0, column=3, sticky="ew", padx=(6, 14))
-        ttk.Label(filters, text=bi("标题筛选", "Title Filter"), style="Panel.TLabel").grid(row=0, column=4, sticky="w")
-        ttk.Entry(filters, textvariable=self.title_filter_var, width=18).grid(row=0, column=5, sticky="ew", padx=(6, 14))
-        ttk.Button(filters, text=bi("刷新", "Refresh"), command=self.refresh_threads, width=12, style="Quiet.TButton").grid(row=0, column=6, sticky="ew")
-        ttk.Button(filters, text=bi("修复选中", "Repair"), command=self.repair_selected, width=12, style="Primary.TButton").grid(
-            row=0, column=7, sticky="ew", padx=(8, 0)
+        self._field_label(filters, "Codex Home", 0, 0)
+        tk.Entry(filters, textvariable=self.codex_home_var, relief="solid", bd=1, font=("Segoe UI", 10)).grid(
+            row=0, column=1, sticky="ew", padx=(8, 14), ipady=6
         )
+        self._field_label(filters, "Workspace", 0, 2)
+        tk.Entry(filters, textvariable=self.workspace_filter_var, relief="solid", bd=1, font=("Segoe UI", 10)).grid(
+            row=0, column=3, sticky="ew", padx=(8, 14), ipady=6
+        )
+        self._field_label(filters, "Title", 0, 4)
+        tk.Entry(filters, textvariable=self.title_filter_var, width=18, relief="solid", bd=1, font=("Segoe UI", 10)).grid(
+            row=0, column=5, sticky="ew", padx=(8, 14), ipady=6
+        )
+        self._button(filters, text="刷新", command=self.refresh_threads, row=0, column=6, bg="#dbe5f1", fg=COLORS["ink"], padx=(0, 8))
+        self._button(filters, text="修复选中", command=self.repair_selected, row=0, column=7, bg=COLORS["accent"])
 
-        options = ttk.LabelFrame(
+        options = self._section(
             controls,
-            text=bi("扫描选项", "Scan Options"),
-            padding=(12, 10),
-            style="Section.TLabelframe",
+            title=bi("扫描选项", "Scan Options"),
+            row=1,
+            column=0,
+            padx=(0, 8),
+            pady=(10, 0),
         )
-        options.grid(row=1, column=0, sticky="ew", pady=(10, 0), padx=(0, 8))
         options.columnconfigure(8, weight=1)
 
-        ttk.Label(options, text=bi("显示数量", "Limit"), style="Panel.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Spinbox(options, from_=5, to=100, textvariable=self.limit_var, width=7).grid(row=0, column=1, sticky="w", padx=(6, 16))
-        ttk.Label(options, text=bi("卡死阈值", "Stuck (s)"), style="Panel.TLabel").grid(row=0, column=2, sticky="w")
-        ttk.Spinbox(options, from_=30, to=3600, increment=30, textvariable=self.stuck_seconds_var, width=8).grid(row=0, column=3, sticky="w", padx=(6, 16))
-        ttk.Checkbutton(options, text=bi("只看疑似卡死", "Only stuck"), variable=self.only_stuck_var).grid(row=0, column=4, sticky="w", padx=(0, 16))
-        ttk.Checkbutton(
-            options,
-            text=bi("允许补丁修复", "Allow patch repair"),
-            variable=self.allow_fallback_var,
-        ).grid(row=0, column=5, sticky="w", padx=(0, 16))
-        ttk.Checkbutton(
-            options,
-            text=bi("处理全部悬空回合", "Repair all open turns"),
-            variable=self.repair_all_turns_var,
-        ).grid(row=0, column=6, columnspan=2, sticky="w")
-
-        runtime = ttk.LabelFrame(
-            controls,
-            text=bi("运行参数", "Runtime"),
-            padding=(12, 10),
-            style="Section.TLabelframe",
+        self._field_label(options, "数量", 0, 0)
+        tk.Spinbox(options, from_=5, to=100, textvariable=self.limit_var, width=5, relief="solid", bd=1).grid(
+            row=0, column=1, sticky="w", padx=(8, 16), ipady=4
         )
-        runtime.grid(row=1, column=1, sticky="ew", pady=(10, 0), padx=(8, 0))
+        self._field_label(options, "卡死(s)", 0, 2)
+        tk.Spinbox(options, from_=30, to=3600, increment=30, textvariable=self.stuck_seconds_var, width=6, relief="solid", bd=1).grid(
+            row=0, column=3, sticky="w", padx=(8, 16), ipady=4
+        )
+        self._checkbutton(options, "只看卡死", self.only_stuck_var, 0, 4)
+        self._checkbutton(options, "允许补丁修复", self.allow_fallback_var, 0, 5)
+        self._checkbutton(options, "全部 open turns", self.repair_all_turns_var, 0, 6)
+
+        runtime = self._section(
+            controls,
+            title=bi("运行参数", "Runtime"),
+            row=1,
+            column=1,
+            padx=(8, 0),
+            pady=(10, 0),
+        )
         runtime.columnconfigure(8, weight=1)
 
-        ttk.Label(runtime, text="Node", style="Panel.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Entry(runtime, textvariable=self.node_command_var, width=10).grid(row=0, column=1, sticky="w", padx=(6, 16))
-        ttk.Label(runtime, text=bi("IPC 超时", "IPC ms"), style="Panel.TLabel").grid(row=0, column=2, sticky="w")
-        ttk.Spinbox(runtime, from_=3000, to=60000, increment=1000, textvariable=self.timeout_ms_var, width=9).grid(row=0, column=3, sticky="w", padx=(6, 16))
-        ttk.Label(runtime, text=bi("等待", "Settle s"), style="Panel.TLabel").grid(row=0, column=4, sticky="w")
-        ttk.Spinbox(runtime, from_=0, to=60, textvariable=self.settle_seconds_var, width=6).grid(row=0, column=5, sticky="w", padx=(6, 16))
-        ttk.Button(runtime, text=bi("复制 ID", "Copy ID"), command=self.copy_thread_id, width=12, style="Quiet.TButton").grid(row=0, column=6, sticky="ew")
-        ttk.Button(runtime, text=bi("打开 Rollout", "Open Rollout"), command=self.open_rollout, width=14, style="Quiet.TButton").grid(
-            row=0, column=7, sticky="ew", padx=(8, 0)
+        self._field_label(runtime, "Node", 0, 0)
+        tk.Entry(runtime, textvariable=self.node_command_var, width=8, relief="solid", bd=1, font=("Segoe UI", 10)).grid(
+            row=0, column=1, sticky="w", padx=(8, 12), ipady=6
         )
+        self._field_label(runtime, "IPC ms", 0, 2)
+        tk.Spinbox(runtime, from_=3000, to=60000, increment=1000, textvariable=self.timeout_ms_var, width=7, relief="solid", bd=1).grid(
+            row=0, column=3, sticky="w", padx=(8, 12), ipady=4
+        )
+        self._field_label(runtime, "Settle s", 0, 4)
+        tk.Spinbox(runtime, from_=0, to=60, textvariable=self.settle_seconds_var, width=4, relief="solid", bd=1).grid(
+            row=0, column=5, sticky="w", padx=(8, 12), ipady=4
+        )
+        self._button(runtime, text="复制 ID", command=self.copy_thread_id, row=0, column=6, bg="#dbe5f1", fg=COLORS["ink"], padx=(0, 8))
+        self._button(runtime, text="打开 Rollout", command=self.open_rollout, row=0, column=7, bg="#dbe5f1", fg=COLORS["ink"])
 
-        actions = ttk.LabelFrame(
+        actions = self._section(
             controls,
-            text=bi("恢复动作", "Recovery Actions"),
-            padding=(12, 10),
-            style="Section.TLabelframe",
+            title=bi("恢复动作", "Recovery Actions"),
+            row=2,
+            column=0,
+            padx=(0, 8),
+            pady=(10, 0),
         )
-        actions.grid(row=2, column=0, sticky="ew", pady=(10, 0), padx=(0, 8))
         for column in range(4):
             actions.columnconfigure(column, weight=1, uniform="actions")
-        ttk.Button(actions, text=bi("手动压缩", "Manual Compact"), command=self.compact_selected_gpt54, style="Success.TButton").grid(
-            row=0, column=0, sticky="ew", padx=(0, 8)
-        )
-        ttk.Button(actions, text=bi("5.4 回退", "5.4 Fallback"), command=self.fallback_compact_selected_gpt54, style="Warning.TButton").grid(
-            row=0, column=1, sticky="ew", padx=(0, 8)
-        )
-        ttk.Button(actions, text=bi("软刷新", "Soft Reload"), command=self.soft_reload_ui, style="Quiet.TButton").grid(
-            row=0, column=2, sticky="ew", padx=(0, 8)
-        )
-        ttk.Button(actions, text=bi("重载界面", "Restart UI"), command=self.restart_renderer_only, style="Quiet.TButton").grid(
-            row=0, column=3, sticky="ew"
-        )
+        self._button(actions, text="手动压缩", command=self.compact_selected_gpt54, row=0, column=0, bg=COLORS["safe"], padx=(0, 8))
+        self._button(actions, text="5.4 回退", command=self.fallback_compact_selected_gpt54, row=0, column=1, bg="#d97706", padx=(0, 8))
+        self._button(actions, text="软刷新", command=self.soft_reload_ui, row=0, column=2, bg="#dbe5f1", fg=COLORS["ink"], padx=(0, 8))
+        self._button(actions, text="重载界面", command=self.restart_renderer_only, row=0, column=3, bg="#dbe5f1", fg=COLORS["ink"])
 
-        env_frame = ttk.LabelFrame(
+        env_frame = self._section(
             controls,
-            text=bi("\u73af\u5883\u68c0\u67e5 / \u8bca\u65ad", "Environment / Diagnostics"),
-            padding=(12, 10),
-            style="Section.TLabelframe",
+            title=bi("\u73af\u5883\u68c0\u67e5 / \u8bca\u65ad", "Environment / Diagnostics"),
+            row=2,
+            column=1,
+            padx=(8, 0),
+            pady=(10, 0),
         )
-        env_frame.grid(row=2, column=1, sticky="ew", pady=(10, 0), padx=(8, 0))
         env_frame.columnconfigure(0, weight=1)
-        ttk.Label(env_frame, textvariable=self.env_summary_var, anchor="w", style="Muted.Panel.TLabel").grid(row=0, column=0, sticky="ew")
-        ttk.Button(env_frame, text=bi("\u91cd\u65b0\u68c0\u67e5", "Re-check"), command=self.update_environment_status, width=12, style="Quiet.TButton").grid(
-            row=0, column=1, sticky="ew", padx=(8, 0)
-        )
-        ttk.Button(env_frame, text=bi("\u590d\u5236\u8bca\u65ad", "Copy Diagnostics"), command=self.copy_diagnostics, width=16, style="Primary.TButton").grid(
-            row=0, column=2, sticky="ew", padx=(8, 0)
+        tk.Label(
+            env_frame,
+            textvariable=self.env_summary_var,
+            anchor="w",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 10),
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        self._button(env_frame, text="重检", command=self.update_environment_status, row=0, column=1, bg="#dbe5f1", fg=COLORS["ink"], padx=(0, 8))
+        self._button(
+            env_frame,
+            text="复制诊断",
+            command=self.copy_diagnostics,
+            row=0,
+            column=2,
+            bg=COLORS["accent"],
         )
 
         tip_frame = tk.Frame(

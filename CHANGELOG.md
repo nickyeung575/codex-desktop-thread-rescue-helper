@@ -14,6 +14,7 @@
 ### Changed
 
 - Improved GUI layout for smaller screens.
+- Reworked the GUI control area with flatter custom panels and shorter labels so recovery actions, diagnostics, and advanced options remain visible.
 - Split the controls into filter, option, runtime, action, and diagnostics areas.
 - Added horizontal scrolling to the thread list.
 - Hid the `Thread ID` column from the main list while keeping copy/details access.
