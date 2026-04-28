@@ -1,0 +1,8 @@
+reports/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+dist/
+release/
+*.zip
