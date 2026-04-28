@@ -251,7 +251,23 @@ def build_diagnostic_text(
 
     if selected_thread:
         lines.extend(["", "Selected Thread:"])
-        for key in ("thread_id", "title", "status", "model"):
+        for key in (
+            "thread_id",
+            "title",
+            "status",
+            "model",
+            "workspace",
+            "updated",
+            "inspect_status",
+            "compact_state",
+            "compact_detail",
+            "risk",
+            "recommended_action",
+            "recommended_reason",
+            "open_turn_count",
+        ):
+            if key not in selected_thread:
+                continue
             lines.append(f"- {key}: {selected_thread.get(key, '-')}")
 
     if last_action:
@@ -572,6 +588,63 @@ def determine_frontend_sync_hint(
             "Try Soft Reload UI first. If the chat page is still stale, use Restart Renderer Only. Only do this when the thread has no open turn.",
         ),
     )
+
+
+def determine_recommended_action(row) -> dict[str, str]:
+    status_rank = (getattr(row, "status_rank", "") or "").lower()
+    inspect_status = (getattr(row, "inspect_status", "") or "").lower()
+    compact_kind = (getattr(row, "compact_state_kind", "") or "").lower()
+    compact_label = getattr(row, "compact_state_label", "") or ""
+    compact_detail = getattr(row, "compact_state_detail", "") or ""
+    compact_text = f"{compact_label} {compact_detail}".lower()
+    frontend_sync_label = getattr(row, "frontend_sync_label", "") or ""
+
+    if compact_kind == "failure":
+        if any(marker in compact_text for marker in ("404", "403", "model", "access", "unavailable", "does not exist")):
+            return {
+                "action": "5.4 回退",
+                "reason": "最近 compact 像是模型权限、404 或 403 问题；先只给 compact 临时使用 5.4。",
+            }
+        if any(marker in compact_text for marker in ("500", "send error", "sending request", "failed")):
+            return {
+                "action": "5.4 回退",
+                "reason": "最近 compact 返回 HTTP 500 或发送失败；先试 5.4 回退，失败后再考虑修复选中。",
+            }
+
+    if status_rank == "sync" or (inspect_status == "no_open_turn" and frontend_sync_label):
+        return {
+            "action": "软刷新",
+            "reason": "后台已经没有 open turn；先软刷新，如果聊天页仍不同步，再重载界面。",
+        }
+
+    if status_rank == "stuck":
+        return {
+            "action": "手动压缩",
+            "reason": "线程已经像是卡在 open turn；先用手动压缩推进，不要一开始就 patch。",
+        }
+
+    if status_rank == "active":
+        return {
+            "action": "等待或刷新",
+            "reason": "线程还有 open turn，但未达到卡死判断；先等待或刷新列表，不要立刻 patch。",
+        }
+
+    if inspect_status == "no_open_turn" or status_rank == "healthy":
+        return {
+            "action": "不操作",
+            "reason": "当前状态正常，没有看到需要修复的 open turn。",
+        }
+
+    if inspect_status == "orphan_task_started":
+        return {
+            "action": "手动压缩",
+            "reason": "检测到悬空 open turn；先尝试手动压缩。",
+        }
+
+    return {
+        "action": "查看详情",
+        "reason": "状态不够明确；先查看 compact 状态、rollout 和最近动作结果。",
+    }
 
 
 def run_powershell(script: str, timeout_seconds: int = 30) -> subprocess.CompletedProcess[str]:
@@ -1700,11 +1773,21 @@ class RescueApp:
         row = self.selected_row()
         if not row:
             return None
+        recommendation = determine_recommended_action(row)
         return {
             "thread_id": row.thread_id,
             "title": row.title,
             "status": row.status_label,
             "model": (row.model + " " + row.reasoning_effort).strip(),
+            "workspace": row.cwd or "-",
+            "updated": row.updated_text,
+            "inspect_status": row.inspect_status,
+            "compact_state": row.compact_state_label,
+            "compact_detail": row.compact_state_detail or "-",
+            "risk": row.risk_label,
+            "recommended_action": recommendation["action"],
+            "recommended_reason": recommendation["reason"],
+            "open_turn_count": len(row.open_turns),
         }
 
     def copy_diagnostics(self) -> None:
@@ -1826,7 +1909,11 @@ class RescueApp:
         if not row:
             return
 
+        recommendation = determine_recommended_action(row)
         detail_lines = [
+            f"{bi('当前建议', 'Recommended Action')}: {recommendation['action']}",
+            f"{bi('原因', 'Reason')}: {recommendation['reason']}",
+            "",
             f"{bi('线程 ID', 'Thread ID')}: {row.thread_id}",
             f"{bi('标题', 'Title')}: {row.title}",
             f"{bi('状态', 'Status')}: {row.status_label}",

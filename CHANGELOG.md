@@ -7,6 +7,7 @@
 - Added `Start-Rescue.bat` for double-click startup.
 - Added startup checks for Python + tkinter, Node.js, Codex CLI, and Codex Home.
 - Added GUI environment diagnostics and `Copy Diagnostics`.
+- Added per-thread recommended next actions in the details panel and diagnostic copy output.
 - Added diagnostic redaction for common secret fields.
 - Added confirmation before the main repair flow, including fallback patch repair warnings.
 - Added unit tests for script productization and diagnostic redaction.
